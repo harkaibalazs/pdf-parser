@@ -9,6 +9,8 @@ spec:
   # (/app/web_runs) keyed by job id. A download could otherwise land on a
   # different replica than the one that produced it. To scale out, switch
   # web_runs to a shared ReadWriteMany volume (or add session affinity).
+  # Async jobs keep their status in web_runs too, and run inside the pod, so
+  # a rollout kills jobs in progress; they then show as failed on the page.
   replicas: 1
   selector:
     matchLabels:

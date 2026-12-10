@@ -97,6 +97,43 @@ subprocess of `main.py`; on success a download button returns the output as a
 single `.zip`. Per-run files live under `web_runs/` (gitignored) and are
 deleted after 24h (`RUN_TTL_SECONDS`).
 
+### Async mode (upload, then poll)
+
+The page does not wait for parsing inside one request. It uploads the file
+(with a progress bar), the server answers right away with a job id, and the
+page polls the job's status every 2 s until it is done. Big batches therefore
+never hit a proxy or gunicorn request timeout. The job id is kept in the URL
+(`#job=<id>`), so reloading the page, or opening that URL again later, resumes
+tracking the job.
+
+The same API is usable from scripts:
+
+```bash
+curl -F pdf=@papers.zip -F ocr=on -F ocr_lang=eng http://127.0.0.1:5000/jobs
+# 202 {"job_id": "3f2a…", "status_url": "/jobs/3f2a…"}
+
+curl http://127.0.0.1:5000/jobs/3f2a…
+# {"state": "running", "phase": "parsing", "completed": 12, "total": 40,
+#  "current": "chapters/bio.pdf", "log": "…", "error": null, …}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `queued` | Waiting for a free job slot (`JOB_CONCURRENCY` per gunicorn worker, default 1) |
+| `running` | `phase` is `extracting`, `parsing` (see `completed`/`total`/`current`) or `zipping` |
+| `done` | Fetch `download_url` (`/download/<job_id>`) |
+| `failed` | `error` says why |
+
+Job state is stored in `web_runs/<job_id>/status.json`, so any gunicorn worker
+can answer a poll. The job runs in a background thread of the worker that
+received the upload and writes a heartbeat every 10 s; if that worker dies
+(redeploy, OOM kill), the job is reported `failed` once the heartbeat is older
+than `JOB_STALE_SECONDS` (default 90). Inputs are deleted as soon as a job
+finishes, and only the result zip is kept until `RUN_TTL_SECONDS`.
+
+With JavaScript disabled the form falls back to the old synchronous `POST /run`,
+which still holds the request open for the whole parse.
+
 ### Batch mode: upload a ZIP
 
 Upload a `.zip` instead of a `.pdf` and every PDF inside it is parsed. The
@@ -159,13 +196,13 @@ PDFs, the parsed output and the result zip on local disk simultaneously, so
 allow several times `MAX_UPLOAD_MB` of scratch space (`k8s/deploy.yaml` sizes
 the `web_runs` volume and the pod's `ephemeral-storage` accordingly).
 
-Because a batch runs synchronously, a large one can outlast gunicorn's request
-timeout (`GUNICORN_TIMEOUT`, default 600 s) and get killed mid-run — the browser
-sees a 502 with no output. A few hundred MB of PDFs with OCR on will exceed
-600 s; raise the timeout when parsing big archives.
+Parsing runs as a background job (see [Async mode](#async-mode-upload-then-poll)),
+so processing time is no longer bounded by request timeouts. Only the upload
+itself is a long request: the proxy has to allow enough time to receive
+`MAX_UPLOAD_MB` at the client's upload speed. The synchronous no-JavaScript
+fallback (`POST /run`) can still outlast `GUNICORN_TIMEOUT` on big archives.
 
-The app has **no authentication or rate limiting**, and each request parses
-synchronously while holding a worker. It is built for personal/local use; put
+The app has **no authentication or rate limiting**. It is built for personal/local use; put
 it behind an authenticating proxy before exposing it to a network you do not
 control.
 
@@ -187,7 +224,9 @@ Then open http://127.0.0.1:5000. Tunables (env vars, with defaults):
 | `PORT` | `5000` | Port gunicorn binds inside the container |
 | `WEB_CONCURRENCY` | `4` | Number of worker processes |
 | `GUNICORN_THREADS` | `2` | Threads per worker |
-| `GUNICORN_TIMEOUT` | `600` | Worker timeout (s); generous because each request parses synchronously |
+| `GUNICORN_TIMEOUT` | `600` | Worker timeout (s); only the upload and the no-JS `/run` fallback are long requests |
+| `JOB_CONCURRENCY` | `1` | Parse jobs run at once per worker; others wait as `queued` |
+| `JOB_STALE_SECONDS` | `90` | Report a job `failed` when its worker stopped sending heartbeats this long ago |
 
 Running `python webgui.py` directly still uses Flask's built-in dev server
 (single-process) and honours `HOST` / `PORT` / `DEBUG` — handy for local work.
